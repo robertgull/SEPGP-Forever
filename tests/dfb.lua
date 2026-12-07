@@ -56,6 +56,9 @@ local function frame()
     f.SetText = function(self, value) self.text = value end
     f.SetSize = function(self, width, height) self.width, self.height = width, height end
     f.SetWidth = function(self, width) self.width = width end
+    f.GetWidth = function(self) return self.width end
+    f.Enable = function(self) self.enabled = true end
+    f.Disable = function(self) self.enabled = false end
     f.SetResizeBounds = function(self, minWidth, minHeight, maxWidth, maxHeight)
         self.resizeBounds = { minWidth, minHeight, maxWidth, maxHeight }
     end
@@ -199,13 +202,13 @@ receive({ kind = "BID", id = id, choice = 2 }, "RAID", "Alice")
 assert(not DFB.round.responses["alice-realm"])
 receive({ kind = "BID", id = id, choice = 2 }, "WHISPER", "Alice")
 DFB.RecordResponse(id, "Bob", 3)
-assert(DFB.masterFrame.bids.text:find("|cff40bfffAlice|r", 1, true))
-assert(DFB.masterFrame.bids.text:find("|cffbf8040Bob|r", 1, true))
+assert(DFB.masterFrame.bidRows[1].label.text:find("|cff40bfffAlice|r", 1, true))
+assert(DFB.masterFrame.bidRows[2].label.text:find("|cffbf8040Bob|r", 1, true))
 assert(DFB.GetRankedBids()[1].name == "Alice-Realm") -- Category beats ratio.
 DFB.RecordResponse(id, "Bob", 2)
 assert(DFB.GetRankedBids()[1].name == "Bob-Realm") -- Ratio within category.
 DFB.RecordResponse(id, "Bob", 5)
-assert(DFB.masterFrame.bids.text:find("|cffbf8040Bob|r - Pass", 1, true))
+assert(DFB.masterFrame.bidRows[2].label.text:find("|cffbf8040Bob|r - Pass", 1, true))
 local beforeAwardAnnouncements = #announcements
 DFB.Award()
 assert(SEPGP_DB.players.alice.GP == 181) -- 80%, rounded to integer GP.
@@ -229,6 +232,51 @@ for choice, expected in ipairs({101, 81, 51, 0}) do
     DFB.Award()
     assert(SEPGP_DB.players.alice.GP == before + expected)
 end
+-- Click a lower-ranked bidder, retain that selection when bids reorder, and
+-- charge their current category rather than the top bidder's category.
+DFB.Start(link)
+DFB.RecordResponse(DFB.round.id, "Alice", 1)
+DFB.RecordResponse(DFB.round.id, "Bob", 3)
+local rows = DFB.masterFrame.bidRows
+assert(rows[1].selected and not rows[2].selected)
+rows[2].scripts.OnClick(rows[2])
+assert(DFB.round.selectedWinner == "bob-realm" and rows[2].selected)
+assert(DFB.masterFrame.status.text:find("Award: Bob | 51 GP", 1, true))
+DFB.RecordResponse(DFB.round.id, "Bob", 1)
+assert(rows[1].playerKey == "bob-realm" and rows[1].selected)
+DFB.RecordResponse(DFB.round.id, "Bob", 3)
+local aliceBefore, bobBefore = SEPGP_DB.players.alice.GP, SEPGP_DB.players.bob.GP
+DFB.masterFrame.award.scripts.OnClick()
+assert(not DFB.round and SEPGP_DB.players.bob.GP == bobBefore + 51)
+assert(SEPGP_DB.players.alice.GP == aliceBefore and not rows[1]:IsShown())
+-- Passing or leaving invalidates a manual choice without falling back to
+-- another winner; selecting an eligible row explicitly recovers the round.
+DFB.Start(link)
+DFB.RecordResponse(DFB.round.id, "Alice", 1)
+DFB.RecordResponse(DFB.round.id, "Bob", 3)
+rows[2].scripts.OnClick(rows[2])
+DFB.RecordResponse(DFB.round.id, "Bob", 5)
+revision = SEPGP_DB.revision
+assert(not rows[2].enabled and not DFB.masterFrame.award.enabled)
+rows[2].scripts.OnClick(rows[2]) -- Even a direct stale/pass callback cannot select.
+DFB.Award()
+assert(DFB.round and SEPGP_DB.revision == revision)
+rows[1].scripts.OnClick(rows[1])
+assert(DFB.masterFrame.award.enabled)
+roster[2] = "Other-Realm"
+events.scripts.OnEvent(nil, "GROUP_ROSTER_UPDATE")
+assert(not DFB.masterFrame.award.enabled)
+DFB.Award()
+assert(DFB.round and SEPGP_DB.revision == revision)
+roster[2] = "Alice-Realm"
+DFB.CloseRound()
+DFB.Start(link)
+assert(not DFB.round.selectedWinner and not rows[1]:IsShown())
+DFB.RecordResponse(DFB.round.id, "Alice", 1)
+assert(rows[1].selected)
+DFB.masterFrame.scripts.OnSizeChanged(DFB.masterFrame, 330, 340)
+assert(rows[1].width == 250 and rows[1].label.width == 238)
+DFB.CloseRound()
 -- Exact ties resolve deterministically; departing players are excluded.
 SEPGP_DB.players.alice = { EP = 100, GP = 100 }
 SEPGP_DB.players.bob = { EP = 100, GP = 100 }

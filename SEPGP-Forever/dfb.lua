@@ -256,6 +256,39 @@ local function Window(name, title, width, height)
     return frame
 end
 
+-- Resolve manual selections against current bids; never silently award somebody
+-- else if the selected player leaves or changes their response to Pass.
+local function AwardBid(round, bids)
+    if not round.selectedWinner then return bids[1] end
+    for _, bid in ipairs(bids) do
+        if NameKey(bid.name) == round.selectedWinner then return bid end
+    end
+end
+
+local function BidRow(frame, index)
+    local row = frame.bidRows[index]
+    if row then return row end
+    row = CreateFrame("Button", nil, frame.bidContent)
+    row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+    row.background = row:CreateTexture(nil, "BACKGROUND")
+    row.background:SetAllPoints(row)
+    row.label = Label(row, "", 6, -4, 238)
+    row.label:SetFontObject("GameFontHighlightSmall")
+    row:SetScript("OnClick", function(self)
+        local round = DFB.round
+        if not round or round.pendingAward or round.id ~= self.roundID or not DFB.IsMaster() then return end
+        for _, bid in ipairs(DFB.GetRankedBids()) do
+            if NameKey(bid.name) == self.playerKey then
+                round.selectedWinner = self.playerKey
+                DFB.Refresh()
+                return
+            end
+        end
+    end)
+    frame.bidRows[index] = row
+    return row
+end
+
 function DFB.Refresh()
     local frame = DFB.masterFrame
     if not frame then return end
@@ -265,7 +298,8 @@ function DFB.Refresh()
             or "Shift-click an item in your bags or the loot window to start bidding.")
         frame.status:SetText(frame.compactLayout and "Corpse loot is assigned. Trade bag items."
             or "Award assigns corpse loot automatically. Trade bag items after awarding.")
-        frame.bids:SetText("")
+        for _, row in ipairs(frame.bidRows) do row:Hide() end
+        frame.bidContent:SetHeight(140)
         frame.award:Disable()
         frame.cancel:Disable()
         return
@@ -273,6 +307,7 @@ function DFB.Refresh()
     frame.item:SetText(round.link .. "\nBase GP: " .. round.gp)
     if round.pendingAward then
         frame.status:SetText("Assigning loot to " .. round.pendingAward.name .. "...")
+        for _, row in ipairs(frame.bidRows) do row:Disable() end
         frame.award:Disable()
         frame.cancel:Disable()
         return
@@ -280,26 +315,42 @@ function DFB.Refresh()
     local count, total = 0, 0
     for _ in pairs(round.eligible) do total = total + 1 end
     for _ in pairs(round.responses) do count = count + 1 end
-    frame.status:SetText(string.format(frame.compactLayout
-        and "Responses: %d/%d\nPriority: category, then EP/GP."
-        or "Responses: %d/%d. Priority: category, then EP/GP.\nEqual ratios use name order. Award closes bidding.", count, total))
-    local lines = {}
+    local entries = {}
     local _, classes = DFB.GetRoster()
     local ranked = DFB.GetRankedBids()
+    local winner = AwardBid(round, ranked)
+    frame.status:SetText(string.format("Responses: %d/%d. Click a name.\n%s", count, total,
+        winner and ("Award: " .. SEPGP.DisplayName(winner.name) .. " | " .. Cost(round, winner.choice) .. " GP")
+        or (round.selectedWinner and "Selection unavailable. Choose another bidder." or "Waiting for eligible bids.")))
     for i, bid in ipairs(ranked) do
-        lines[#lines + 1] = string.format("%d. %s\n   %s | PR %.3f | %d GP", i,
-            BidderName(bid.name, classes), round.choices[bid.choice].label, bid.pr, Cost(round, bid.choice))
+        entries[#entries + 1] = { key = NameKey(bid.name), text = string.format("%d. %s\n   %s | PR %.3f | %d GP", i,
+            BidderName(bid.name, classes), round.choices[bid.choice].label, bid.pr, Cost(round, bid.choice)) }
     end
     for key, choice in pairs(round.responses) do
         if choice == 5 then
-            lines[#lines + 1] = BidderName(round.eligible[key], classes) .. " - " .. round.choices[5].label
+            entries[#entries + 1] = { text = BidderName(round.eligible[key], classes) .. " - " .. round.choices[5].label }
         end
     end
-    frame.bids:SetText(table.concat(lines, "\n"))
-    local height = math.max(140, frame.bids:GetStringHeight() or #lines * 32)
-    frame.bids:SetHeight(height)
-    frame.bidContent:SetHeight(height)
-    if #ranked > 0 then frame.award:Enable() else frame.award:Disable() end
+    local offset = 0
+    for index, entry in ipairs(entries) do
+        local row = BidRow(frame, index)
+        row.playerKey, row.roundID = entry.key, round.id
+        local width = frame:GetWidth() - 80
+        row.label:SetWidth(width - 12)
+        row.label:SetText(entry.text)
+        local height = math.max(entry.key and 40 or 24, (row.label:GetStringHeight() or 0) + 8)
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", 0, -offset)
+        row:SetSize(width, height)
+        row.selected = entry.key ~= nil and winner ~= nil and entry.key == NameKey(winner.name)
+        row.background:SetColorTexture(1, 0.82, 0, row.selected and 0.22 or 0)
+        if entry.key then row:Enable() else row:Disable() end
+        row:Show()
+        offset = offset + height
+    end
+    for index = #entries + 1, #frame.bidRows do frame.bidRows[index]:Hide() end
+    frame.bidContent:SetHeight(math.max(140, offset))
+    if winner then frame.award:Enable() else frame.award:Disable() end
     frame.cancel:Enable()
 end
 
@@ -336,8 +387,12 @@ function DFB.Award()
     local round = DFB.round
     if not round or round.pendingAward then return end
     if not DFB.IsMaster() then DFB.CloseRound(); return end
-    local winner = DFB.GetRankedBids()[1]
-    if not winner then print("SEPGP: No eligible bids. Cancel or wait for responses."); return end
+    local winner = AwardBid(round, DFB.GetRankedBids())
+    if not winner then
+        DFB.Refresh()
+        print("SEPGP: Select an eligible bidder, or wait for responses.")
+        return
+    end
     if not round.lootSlot then DFB.CompleteAward(round, winner); return end
     if not DFB.lootOpen or round.lootSession ~= DFB.lootSession
         or GetLootSlotLink(round.lootSlot) ~= round.link then
@@ -407,8 +462,7 @@ function DFB.Open()
         content:SetSize(250, 140)
         frame.bidContent = content
         scroll:SetScrollChild(content)
-        frame.bids = Label(content, "", 0, 0, 250)
-        frame.bids:SetFontObject("GameFontHighlightSmall")
+        frame.bidRows = {}
         frame.award = Button(frame, "Award", 20, -295, 110, DFB.Award)
         frame.cancel = Button(frame, "Cancel bidding", 140, -295, 150, function() DFB.CloseRound() end)
         frame.award:ClearAllPoints()
@@ -428,7 +482,6 @@ function DFB.Open()
             self.status:SetWidth(width - 40)
             self.itemHover:SetWidth(width - 40)
             self.bidContent:SetWidth(width - 80)
-            self.bids:SetWidth(width - 80)
             local buttonWidth = (width - 50) / 2
             self.award:SetWidth(buttonWidth)
             self.cancel:SetWidth(buttonWidth)
